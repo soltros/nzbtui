@@ -989,21 +989,6 @@ impl DownloadEngine {
 
         let pp = cfg.downloads.post_process.clone();
 
-        // Some indexers publish each chunk as a separate, extensionless NZB file
-        // (`name`, `name-2`, ...). Reassemble complete numbered sets first.
-        match postproc::join_numbered_parts(&work_dir) {
-            Ok((_, messages)) => {
-                for message in messages {
-                    self.log(LogLevel::Info, message).await;
-                }
-            }
-            Err(e) => {
-                self.finish_job(job_id, JobStatus::Failed, Some(e.to_string()), None)
-                    .await;
-                return;
-            }
-        }
-
         // Phase 2: PAR2 Verify + on-demand recovery volume download + Repair
         if pp.verify_par2 {
             self.update_stage(job_id, JobStatus::Verifying, "Verifying PAR2 checksums…")
@@ -1031,6 +1016,18 @@ impl DownloadEngine {
                         }
                         self.log(LogLevel::Success, format!("PAR2 repair succeeded: {}", nzb.title))
                             .await;
+                    } else {
+                        for p in &pools {
+                            p.close_all().await;
+                        }
+                        self.finish_job(
+                            job_id,
+                            JobStatus::Failed,
+                            Some("PAR2 found damaged data, but PAR2 repair is disabled".into()),
+                            None,
+                        )
+                        .await;
+                        return;
                     }
                 }
                 Ok((Par2VerifyOutcome::NeedMoreBlocks { blocks_needed }, _)) => {
@@ -1108,6 +1105,20 @@ impl DownloadEngine {
                             ),
                         )
                         .await;
+                        for p in &pools {
+                            p.close_all().await;
+                        }
+                        self.finish_job(
+                            job_id,
+                            JobStatus::Failed,
+                            Some(format!(
+                                "PAR2 needs {} more recovery blocks; repair is disabled or no additional recovery files are available",
+                                blocks_needed
+                            )),
+                            None,
+                        )
+                        .await;
+                        return;
                     }
                 }
                 Err(e) => {
@@ -1229,7 +1240,6 @@ impl DownloadEngine {
                 let segments_done = Arc::clone(segments_done);
                 let segments_missing = Arc::clone(segments_missing);
                 let target_path = Arc::clone(&target_path);
-                let work_dir = work_dir.to_path_buf();
                 let file_lock = Arc::clone(&file_lock);
                 let fatal_error = Arc::clone(&fatal_error);
 
@@ -1291,18 +1301,24 @@ impl DownloadEngine {
                                             segments_done.fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         }
-                                        // An NZB may contain one <file> element for each
-                                        // multipart yEnc posting. Group those postings by the
-                                        // yEnc name so their byte ranges assemble into one file.
-                                        let yenc_name =
-                                            crate::nzb::sanitize_filename(&decoded.filename);
-                                        let path = if yenc_name.is_empty()
-                                            || yenc_name == "unknown.bin"
-                                        {
-                                            (*target_path).clone()
-                                        } else {
-                                            work_dir.join(yenc_name)
+                                        let Some(end) = decoded
+                                            .offset
+                                            .checked_add(decoded.data.len() as u64)
+                                        else {
+                                            segments_missing.fetch_add(1, Ordering::Relaxed);
+                                            segments_done.fetch_add(1, Ordering::Relaxed);
+                                            continue;
                                         };
+                                        if end > decoded.total_size {
+                                            segments_missing.fetch_add(1, Ordering::Relaxed);
+                                            segments_done.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        // An NZB <file> is the assembly boundary. Its article
+                                        // segments must be written into that one file at their
+                                        // yEnc offsets; trusting a per-article filename here
+                                        // splits files apart (or makes unrelated files collide).
+                                        let path = (*target_path).clone();
                                         let lock = Arc::clone(&file_lock);
                                         let offset = decoded.offset;
                                         let data = decoded.data;

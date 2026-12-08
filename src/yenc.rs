@@ -3,6 +3,7 @@ use crc32fast::Hasher;
 
 #[derive(Debug, Clone)]
 pub struct DecodedYenc {
+    #[allow(dead_code)]
     pub filename: String,
     pub total_size: u64,
     /// 0-based byte offset where this part begins in the target file.

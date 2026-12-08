@@ -41,8 +41,10 @@ Archive detection uses common extensions and file signatures, including for exte
 
 ```bash
 ./scripts/build-deb.sh
-sudo apt install ./target/debian/nzbtui_0.4.2_amd64.deb
+sudo apt install ./target/debian/nzbtui_0.4.2.1_amd64.deb
 ```
+
+The DEB package version includes a `.1` packaging revision; the executable reports its Cargo version (`0.4.2`).
 
 Using `sudo apt install ./target/debian/...deb` (instead of `dpkg -i`) automatically installs recommended post-processing tools (`par2`, `7zip`/`p7zip-full`, `unrar`, `unzip`) if they are not already present.
 

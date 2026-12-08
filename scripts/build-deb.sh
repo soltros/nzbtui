@@ -6,13 +6,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 PKG_NAME="nzbtui"
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+# Debian package revisions may have an additional component; Cargo's crate
+# version remains SemVer (x.y.z), while this defaults the DEB to x.y.z.1.
+VERSION="${DEB_VERSION:-${CARGO_VERSION}.1}"
 ARCH="$(dpkg --print-architecture)"
 OUT_DIR="target/debian"
 STAGE_DIR="$OUT_DIR/stage_${PKG_NAME}_${VERSION}_${ARCH}"
 DEB_PATH="$OUT_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-echo "==> Building release binary for ${PKG_NAME} v${VERSION} (${ARCH})..."
+echo "==> Building ${PKG_NAME} v${CARGO_VERSION} for Debian package ${VERSION} (${ARCH})..."
 cargo build --release --locked --offline 2>/dev/null || cargo build --release --locked || cargo build --release
 
 rm -rf "$STAGE_DIR"

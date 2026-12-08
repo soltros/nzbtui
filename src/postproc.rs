@@ -2,9 +2,9 @@ use crate::config::PostProcessConfig;
 use crate::nzb::{is_obfuscated_name, sanitize_filename};
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -22,155 +22,6 @@ pub enum Par2VerifyOutcome {
     Skipped(String),
 }
 
-/// Join complete, conventionally numbered release chunks such as `release`,
-/// `release-2`, ... before PAR2 verification and extraction.
-pub fn join_numbered_parts(dir: &Path) -> Result<(usize, Vec<String>)> {
-    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let suffix_re = SUFFIX_RE.get_or_init(|| Regex::new(r"^(.+)-(\d+)$").unwrap());
-    let mut groups: HashMap<String, BTreeMap<u32, PathBuf>> = HashMap::new();
-
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(captures) = suffix_re.captures(name) else {
-            continue;
-        };
-        let Some(index) = captures.get(2).and_then(|m| m.as_str().parse::<u32>().ok()) else {
-            continue;
-        };
-        if index == 0 {
-            continue;
-        }
-        groups
-            .entry(captures[1].to_string())
-            .or_default()
-            .insert(index, path);
-    }
-
-    let mut candidates = Vec::<(String, BTreeMap<u32, PathBuf>)>::new();
-    let mut messages = Vec::new();
-    for (base, mut parts) in groups {
-        let base_path = dir.join(&base);
-        if base_path.is_file() {
-            if parts.contains_key(&1) {
-                continue;
-            }
-            parts.insert(1, base_path);
-        } else if !parts.contains_key(&1) {
-            continue;
-        }
-
-        let Some(&last) = parts.keys().next_back() else {
-            continue;
-        };
-        if parts.len() < 8 {
-            messages.push(format!(
-                "Found only {} numbered pieces for {}; leaving them separate",
-                parts.len(), base
-            ));
-            continue;
-        }
-        let missing: Vec<u32> = (1..=last)
-            .filter(|index| !parts.contains_key(index))
-            .take(8)
-            .collect();
-        if !missing.is_empty() || parts.len() as u32 != last {
-            messages.push(format!(
-                "Cannot join {}: found {} pieces through {}, missing {:?}",
-                base,
-                parts.len(),
-                last,
-                missing
-            ));
-            continue;
-        }
-        candidates.push((base, parts));
-    }
-    candidates.sort_by_key(|(_, parts)| std::cmp::Reverse(parts.len()));
-
-    let mut consumed = Vec::<PathBuf>::new();
-    let mut joined_count = 0usize;
-    for (base, parts) in candidates {
-        if parts.values().any(|path| consumed.contains(path)) {
-            continue;
-        }
-        let base_path = dir.join(&base);
-        let temp_path = dir.join(format!(".nzbtui-join-{}.tmp", uuid::Uuid::new_v4()));
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-
-        let copy_result = (|| -> Result<()> {
-            for path in parts.values() {
-                let mut input = fs::File::open(path)?;
-                std::io::copy(&mut input, &mut output)?;
-            }
-            output.flush()?;
-            output.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = copy_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        drop(output);
-        fs::rename(&temp_path, &base_path)?;
-        for path in parts.values() {
-            if *path != base_path {
-                fs::remove_file(path)?;
-            }
-            consumed.push(path.clone());
-        }
-        messages.push(format!("Joined {} numbered pieces into {}", parts.len(), base));
-        joined_count += 1;
-    }
-
-    Ok((joined_count, messages))
-}
-
-fn numbered_release_part_paths(dir: &Path) -> Result<HashSet<PathBuf>> {
-    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let suffix_re = SUFFIX_RE.get_or_init(|| Regex::new(r"^(.+)-(\d+)$").unwrap());
-    let mut groups: HashMap<String, BTreeMap<u32, PathBuf>> = HashMap::new();
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(captures) = suffix_re.captures(name) else {
-            continue;
-        };
-        let Some(index) = captures.get(2).and_then(|m| m.as_str().parse::<u32>().ok()) else {
-            continue;
-        };
-        groups
-            .entry(captures[1].to_string())
-            .or_default()
-            .insert(index, path);
-    }
-
-    let mut numbered = HashSet::new();
-    for (base, mut parts) in groups {
-        let base_path = dir.join(&base);
-        if base_path.is_file() && !parts.contains_key(&1) {
-            parts.insert(1, base_path);
-        }
-        if parts.len() >= 8 {
-            numbered.extend(parts.into_values());
-        }
-    }
-    Ok(numbered)
-}
-
 pub fn which_binary(candidates: &[&str]) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for &bin in candidates {
@@ -184,26 +35,157 @@ pub fn which_binary(candidates: &[&str]) -> Option<String> {
     None
 }
 
-pub fn find_par2_index_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    static VOL_RE: OnceLock<Regex> = OnceLock::new();
-    let vol_re = VOL_RE.get_or_init(|| Regex::new(r"(?i)\.vol\d+\+\d+\.par2$").unwrap());
+#[derive(Debug)]
+struct Par2Aliases {
+    indices: Vec<PathBuf>,
+    aliases: Vec<PathBuf>,
+    expected_files: Vec<(String, u64)>,
+}
 
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    let lower = name.to_lowercase();
-                    if lower.ends_with(".par2") && !vol_re.is_match(&lower) {
-                        out.push(path);
-                    }
-                }
-            }
+impl Drop for Par2Aliases {
+    fn drop(&mut self) {
+        for path in &self.aliases {
+            let _ = fs::remove_file(path);
         }
     }
-    out.sort();
-    out
+}
+
+/// Give extensionless PAR2 packets conventional names so par2cmdline discovers
+/// the index and recovery volumes as one set. Keep originals untouched.
+fn prepare_par2_aliases(dir: &Path) -> Result<Par2Aliases> {
+    let mut indices_by_set = HashMap::<[u8; 16], PathBuf>::new();
+    let mut expected_by_set = HashMap::<[u8; 16], Vec<(String, u64)>>::new();
+    let mut recovery = Vec::<(PathBuf, [u8; 16], u32, u32)>::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mut file = fs::File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        let mut pos = 0u64;
+        let mut has_main = false;
+        let mut set_id = [0u8; 16];
+        let mut exponents = Vec::new();
+        let mut expected_files = Vec::new();
+        while pos + 64 <= file_len {
+            file.seek(SeekFrom::Start(pos))?;
+            let mut header = [0u8; 64];
+            if file.read_exact(&mut header).is_err() || &header[..8] != b"PAR2\0PKT" {
+                break;
+            }
+            let packet_len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            if packet_len < 64 || pos + packet_len > file_len {
+                break;
+            }
+            set_id.copy_from_slice(&header[32..48]);
+            let packet_kind = &header[48..64];
+            if packet_kind.starts_with(b"PAR 2.0\0Main\0") {
+                has_main = true;
+            } else if packet_kind.starts_with(b"PAR 2.0\0FileDesc") && packet_len >= 120 {
+                let mut payload = [0u8; 4096];
+                let payload_len = (packet_len - 64).min(payload.len() as u64) as usize;
+                file.read_exact(&mut payload[..payload_len])?;
+                if payload_len >= 56 {
+                    let expected_size = u64::from_le_bytes(payload[48..56].try_into().unwrap());
+                    let raw_name = payload[56..payload_len]
+                        .split(|b| *b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    if let Ok(name) = std::str::from_utf8(raw_name) {
+                        let name = crate::nzb::sanitize_filename(name);
+                        if !name.is_empty() {
+                            expected_files.push((name, expected_size));
+                        }
+                    }
+                }
+            } else if packet_kind.starts_with(b"PAR 2.0\0RecvSlic") {
+                if packet_len >= 68 {
+                    let mut exponent = [0u8; 4];
+                    file.read_exact(&mut exponent)?;
+                    exponents.push(u32::from_le_bytes(exponent));
+                }
+            }
+            pos += packet_len;
+        }
+        if has_main {
+            indices_by_set.entry(set_id).or_insert(path);
+            expected_by_set.entry(set_id).or_default().extend(expected_files);
+        } else if !exponents.is_empty() {
+            exponents.sort_unstable();
+            let first = exponents[0];
+            recovery.push((path, set_id, first, exponents.len() as u32));
+        }
+    }
+
+    let nonce = uuid::Uuid::new_v4();
+    let mut aliases = Vec::new();
+    let mut alias_indices = Vec::new();
+    let mut expected_files = Vec::new();
+    for (set_id, source) in &indices_by_set {
+        let stem = format!(".nzbtui-par2-{}-{}", nonce, hex_bytes(set_id));
+        let alias = dir.join(format!("{}.par2", stem));
+        fs::hard_link(source, &alias)
+            .or_else(|_| std::os::unix::fs::symlink(source, &alias))?;
+        aliases.push(alias.clone());
+        alias_indices.push(alias);
+        expected_files.extend(expected_by_set.remove(set_id).unwrap_or_default());
+    }
+    for (source, set_id, first, count) in recovery {
+        if !indices_by_set.contains_key(&set_id) {
+            continue;
+        }
+        let stem = format!(".nzbtui-par2-{}-{}", nonce, hex_bytes(&set_id));
+        let alias = dir.join(format!("{}.vol{:02}+{:02}.par2", stem, first, count));
+        if !alias.exists() {
+            fs::hard_link(&source, &alias)
+                .or_else(|_| std::os::unix::fs::symlink(&source, &alias))?;
+            aliases.push(alias);
+        }
+    }
+    alias_indices.sort();
+    Ok(Par2Aliases {
+        indices: alias_indices,
+        aliases,
+        expected_files,
+    })
+}
+
+fn restore_par2_filenames(dir: &Path, expected_files: &[(String, u64)]) -> Result<()> {
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && !is_par2_packet(path))
+        .collect();
+    for (name, expected_size) in expected_files {
+        let destination = dir.join(name);
+        if destination.is_file() && destination.metadata()?.len() == *expected_size {
+            continue;
+        }
+        if destination.exists() {
+            continue;
+        }
+        let candidates: Vec<&PathBuf> = entries
+            .iter()
+            .filter(|path| path.metadata().map(|m| m.len() == *expected_size).unwrap_or(false))
+            .collect();
+        if candidates.len() == 1 {
+            fs::rename(candidates[0], destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_par2_packet(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut signature = [0u8; 8];
+    file.read_exact(&mut signature).is_ok() && &signature == b"PAR2\0PKT"
 }
 
 /// Run `par2 v` on `.par2` index files in `work_dir`.
@@ -215,13 +197,15 @@ pub async fn verify_par2(work_dir: &Path) -> Result<(Par2VerifyOutcome, String)>
         ));
     };
 
-    let indices = find_par2_index_files(work_dir);
+    let par2_aliases = prepare_par2_aliases(work_dir)?;
+    let indices = &par2_aliases.indices;
     if indices.is_empty() {
         return Ok((
-            Par2VerifyOutcome::Skipped("No .par2 index files in release".into()),
+            Par2VerifyOutcome::Skipped("No PAR2 index packets in release".into()),
             String::new(),
         ));
     }
+    restore_par2_filenames(work_dir, &par2_aliases.expected_files)?;
 
     let mut worst_needed = 0usize;
     let mut repair_possible = false;
@@ -285,7 +269,8 @@ fn parse_blocks_needed(text: &str) -> Option<usize> {
 pub async fn repair_par2(work_dir: &Path) -> Result<String> {
     let par2_bin = which_binary(&["par2"])
         .ok_or_else(|| anyhow!("par2 binary not found for repair"))?;
-    let indices = find_par2_index_files(work_dir);
+    let par2_aliases = prepare_par2_aliases(work_dir)?;
+    let indices = &par2_aliases.indices;
     let mut combined = String::new();
 
     for idx in indices {
@@ -603,7 +588,6 @@ pub fn finalize_output(
         if !pp.cleanup_after_extract {
             move_dir_contents(work_dir, &final_dir)?;
         } else {
-            let numbered_parts = numbered_release_part_paths(work_dir)?;
             // Keep non-archive, non-par2 files like .nfo, .mkv, .srt if present alongside archives
             for entry in fs::read_dir(work_dir)?.flatten() {
                 let p = entry.path();
@@ -612,8 +596,8 @@ pub fn finalize_output(
                 }
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     if !is_archive_or_par2(name)
+                        && !is_par2_packet(&p)
                         && archive_kind(&p).is_none()
-                        && !numbered_parts.contains(&p)
                     {
                         let dst = final_dir.join(name);
                         if !dst.exists() {
@@ -632,7 +616,9 @@ pub fn finalize_output(
             }
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                 if pp.cleanup_after_extract
-                    && (name.to_lowercase().ends_with(".par2") || archive_kind(&p).is_some())
+                    && (name.to_lowercase().ends_with(".par2")
+                        || is_par2_packet(&p)
+                        || archive_kind(&p).is_some())
                 {
                     continue;
                 }
@@ -642,6 +628,8 @@ pub fn finalize_output(
         }
     }
 
+    // Recover a media extension only after NZB-file assembly and PAR2 checks.
+    // Tiny first yEnc parts can carry a container signature but are not videos.
     add_detected_media_extensions(&final_dir);
     rename_obfuscated_files(&final_dir, &folder_name);
 
@@ -655,32 +643,6 @@ pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cl
     if !output_dir.is_dir() {
         return Err(anyhow!("Output directory does not exist: {}", output_dir.display()));
     }
-    let has_existing_video = fs::read_dir(output_dir)?.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_file()
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    [".mkv", ".mp4", ".m4v", ".mov", ".avi", ".flv", ".ts", ".mpg"]
-                        .iter()
-                        .any(|ext| lower.ends_with(ext))
-                })
-                .unwrap_or(false)
-    });
-    let (joined, _) = if has_existing_video {
-        (0, Vec::new())
-    } else {
-        join_numbered_parts(output_dir)?
-    };
-    let mut removed_numbered_parts = false;
-    if has_existing_video && cleanup {
-        for path in numbered_release_part_paths(output_dir)? {
-            fs::remove_file(path)?;
-            removed_numbered_parts = true;
-        }
-    }
     let extract_dir = output_dir.join(".nzbtui-extract-tmp");
     if extract_dir.exists() {
         fs::remove_dir_all(&extract_dir)?;
@@ -688,29 +650,26 @@ pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cl
     let (count, _) = extract_archives(output_dir, &extract_dir, password).await?;
     if count == 0 {
         let _ = fs::remove_dir_all(&extract_dir);
-        add_detected_media_extensions(output_dir);
-        return Ok(joined + if removed_numbered_parts { 1 } else { 0 });
+        return Ok(0);
     }
     move_dir_contents(&extract_dir, output_dir)?;
     let _ = fs::remove_dir(&extract_dir);
     if cleanup {
-        for path in numbered_release_part_paths(output_dir)? {
-            fs::remove_file(path)?;
-            removed_numbered_parts = true;
-        }
         for entry in fs::read_dir(output_dir)?.flatten() {
             let p = entry.path();
             if p.is_file() && p != extract_dir {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if is_archive_or_par2(name) || archive_kind(&p).is_some() {
+                    if is_archive_or_par2(name)
+                        || is_par2_packet(&p)
+                        || archive_kind(&p).is_some()
+                    {
                         fs::remove_file(p)?;
                     }
                 }
             }
         }
     }
-    add_detected_media_extensions(output_dir);
-    Ok(joined + count + if removed_numbered_parts { 1 } else { 0 })
+    Ok(count)
 }
 
 /// If `final_dir` contains obfuscated filenames (e.g. `350127o75I6o3L1o5w08w68K5y275182.mkv`)
@@ -763,7 +722,9 @@ fn add_detected_media_extensions(dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_file()
+            || path.metadata().map(|m| m.len() < 1024 * 1024).unwrap_or(true)
+        {
             continue;
         }
         let Some(ext) = media_extension(&path) else {
@@ -901,5 +862,49 @@ mod tests {
         assert!(is_archive_or_par2("movie.7z.001"));
         assert!(!is_archive_or_par2("movie.mkv"));
         assert!(!is_archive_or_par2("movie.srt"));
+    }
+
+    #[test]
+    fn test_extensionless_par2_packets_get_aliases() {
+        let dir = std::env::temp_dir().join(format!("nzbtui-par2-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let set_id = [0x5au8; 16];
+        let mut index = vec![0u8; 64];
+        index[..8].copy_from_slice(b"PAR2\0PKT");
+        index[8..16].copy_from_slice(&64u64.to_le_bytes());
+        index[32..48].copy_from_slice(&set_id);
+        index[48..61].copy_from_slice(b"PAR 2.0\0Main\0");
+        let filename = b"video.mkv\0";
+        let mut file_desc = vec![0u8; 64 + 56 + filename.len()];
+        file_desc[..8].copy_from_slice(b"PAR2\0PKT");
+        let file_desc_len = file_desc.len() as u64;
+        file_desc[8..16].copy_from_slice(&file_desc_len.to_le_bytes());
+        file_desc[32..48].copy_from_slice(&set_id);
+        file_desc[48..64].copy_from_slice(b"PAR 2.0\0FileDesc");
+        file_desc[64 + 48..64 + 56].copy_from_slice(&4u64.to_le_bytes());
+        file_desc[64 + 56..].copy_from_slice(filename);
+        index.extend_from_slice(&file_desc);
+        fs::write(dir.join("release"), index).unwrap();
+        fs::write(dir.join("obfuscated-output"), b"data").unwrap();
+
+        let mut recovery = vec![0u8; 68];
+        recovery[..8].copy_from_slice(b"PAR2\0PKT");
+        recovery[8..16].copy_from_slice(&68u64.to_le_bytes());
+        recovery[32..48].copy_from_slice(&set_id);
+        recovery[48..64].copy_from_slice(b"PAR 2.0\0RecvSlic");
+        recovery[64..68].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(dir.join("release-2"), recovery).unwrap();
+
+        let aliases = prepare_par2_aliases(&dir).unwrap();
+        assert_eq!(aliases.indices.len(), 1);
+        assert_eq!(aliases.aliases.len(), 2);
+        assert_eq!(aliases.expected_files, vec![("video.mkv".into(), 4)]);
+        assert!(aliases.aliases.iter().any(|p| p.to_string_lossy().ends_with("vol00+01.par2")));
+        restore_par2_filenames(&dir, &aliases.expected_files).unwrap();
+        assert!(dir.join("video.mkv").is_file());
+        let alias_paths = aliases.aliases.clone();
+        drop(aliases);
+        assert!(alias_paths.iter().all(|p| !p.exists()));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

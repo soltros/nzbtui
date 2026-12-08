@@ -102,9 +102,9 @@ lock.write_text(text)
 PY
 
 echo "Building nzbtui v$VERSION Debian package..."
-./scripts/build-deb.sh
+DEB_VERSION="${VERSION}.1" ./scripts/build-deb.sh
 ARCH="$(dpkg --print-architecture)"
-DEB_PATH="target/debian/nzbtui_${VERSION}_${ARCH}.deb"
+DEB_PATH="target/debian/nzbtui_${VERSION}.1_${ARCH}.deb"
 [[ -f "$DEB_PATH" ]] || die "Package was not created: $DEB_PATH"
 
 git add Cargo.toml Cargo.lock README.md debian/nzbtui.1 \
