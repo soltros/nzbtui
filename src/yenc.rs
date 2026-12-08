@@ -36,7 +36,9 @@ pub fn decode(raw: &[u8]) -> Result<DecodedYenc> {
     let ybegin_str = String::from_utf8_lossy(ybegin_line);
     let total_size = parse_kv_u64(&ybegin_str, "size")
         .ok_or_else(|| anyhow!("Missing size in =ybegin header"))?;
-    let filename = parse_name(&ybegin_str).unwrap_or_else(|| "unknown.bin".to_string());
+    // Keep a missing yEnc name empty so the caller can fall back to the NZB subject.
+    // A shared `unknown.bin` name makes unrelated articles collide during assembly.
+    let filename = parse_name(&ybegin_str).unwrap_or_default();
     let is_multipart = parse_kv_u64(&ybegin_str, "part").is_some();
 
     // 2. If multipart, locate `=ypart ` header

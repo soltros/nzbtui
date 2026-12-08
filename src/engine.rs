@@ -1194,7 +1194,6 @@ impl DownloadEngine {
                 file.segments.clone(),
             )));
             let target_path = Arc::new(work_dir.join(&file.filename));
-            let resolved_name = Arc::new(tokio::sync::Mutex::new(None::<String>));
             let file_lock = Arc::new(std::sync::Mutex::new(()));
             let fatal_error: Arc<tokio::sync::Mutex<Option<String>>> =
                 Arc::new(tokio::sync::Mutex::new(None));
@@ -1215,7 +1214,7 @@ impl DownloadEngine {
                 let segments_done = Arc::clone(segments_done);
                 let segments_missing = Arc::clone(segments_missing);
                 let target_path = Arc::clone(&target_path);
-                let resolved_name = Arc::clone(&resolved_name);
+                let work_dir = work_dir.to_path_buf();
                 let file_lock = Arc::clone(&file_lock);
                 let fatal_error = Arc::clone(&fatal_error);
 
@@ -1277,15 +1276,18 @@ impl DownloadEngine {
                                             segments_done.fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         }
+                                        // An NZB may contain one <file> element for each
+                                        // multipart yEnc posting. Group those postings by the
+                                        // yEnc name so their byte ranges assemble into one file.
+                                        let yenc_name =
+                                            crate::nzb::sanitize_filename(&decoded.filename);
+                                        let path = if yenc_name.is_empty()
+                                            || yenc_name == "unknown.bin"
                                         {
-                                            let mut rn = resolved_name.lock().await;
-                                            if rn.is_none() && !decoded.filename.is_empty() {
-                                                *rn = Some(crate::nzb::sanitize_filename(
-                                                    &decoded.filename,
-                                                ));
-                                            }
-                                        }
-                                        let path = (*target_path).clone();
+                                            (*target_path).clone()
+                                        } else {
+                                            work_dir.join(yenc_name)
+                                        };
                                         let lock = Arc::clone(&file_lock);
                                         let offset = decoded.offset;
                                         let data = decoded.data;
@@ -1337,16 +1339,6 @@ impl DownloadEngine {
 
             if let Some(err) = fatal_error.lock().await.take() {
                 return Err(anyhow!(err));
-            }
-
-            // Rename file if yEnc header gave a cleaner/true filename (e.g. obfuscated NZB subjects!)
-            if let Some(true_name) = resolved_name.lock().await.take() {
-                if !true_name.is_empty() && true_name != file.filename && target_path.exists() {
-                    let dest = work_dir.join(&true_name);
-                    if !dest.exists() {
-                        let _ = fs::rename(&*target_path, &dest);
-                    }
-                }
             }
 
             files_done.fetch_add(1, Ordering::Relaxed);
