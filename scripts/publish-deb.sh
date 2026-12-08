@@ -11,11 +11,19 @@ die() {
 }
 
 for command_name in cargo dpkg dpkg-deb gh git python3; do
-  command -v "$command_name" >/dev/null 2>&1 || die "Required command not found: $command_name"
+  if ! command -v "$command_name" >/dev/null 2>&1; then
+    case "$command_name" in
+      cargo) die "Install the Rust toolchain (rustc and Cargo) first" ;;
+      dpkg|dpkg-deb) die "Install the Debian packaging tools first (dpkg and dpkg-deb)" ;;
+      gh) die "Install GitHub CLI first, then authenticate with: gh auth login" ;;
+      *) die "Required command not found: $command_name" ;;
+    esac
+  fi
 done
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Run this from an nzbtui Git checkout"
-[[ -z "$(git status --porcelain)" ]] || die "Commit or stash all changes before publishing"
+DIRTY_PATHS="$(git status --porcelain --untracked-files=all | awk 'substr($0, 4) != "scripts/publish-deb.sh" { print }')"
+[[ -z "$DIRTY_PATHS" ]] || die "Commit or stash all changes before publishing"
 
 BRANCH="$(git symbolic-ref --quiet --short HEAD)" || die "Checkout a branch before publishing"
 UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)" \
