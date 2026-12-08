@@ -41,10 +41,10 @@ Archive detection uses common extensions and file signatures, including for exte
 
 ```bash
 ./scripts/build-deb.sh
-sudo apt install ./target/debian/nzbtui_0.4.2.1_amd64.deb
+sudo apt install ./target/debian/nzbtui_0.4.3.1_amd64.deb
 ```
 
-The DEB package version includes a `.1` packaging revision; the executable reports its Cargo version (`0.4.2`).
+The DEB package version includes a `.1` packaging revision; the executable reports its Cargo version (`0.4.3`).
 
 To publish a specific release, run `RELEASE_VERSION=0.4.3 ./scripts/publish-deb.sh`; it builds the `0.4.3.1` DEB and creates the matching `v0.4.3` GitHub release. Without `RELEASE_VERSION`, the script publishes the next patch release.
 
@@ -62,7 +62,7 @@ The Alpine package builds a **statically linked musl binary** (`+crt-static`) so
 Install on **iSH (iOS)** or Alpine Linux:
 
 ```sh
-apk add --allow-untrusted ./nzbtui-0.4.2-r0-x86.apk
+apk add --allow-untrusted ./nzbtui-0.4.3-r0-x86.apk
 # Optional post-processing tools on Alpine/iSH:
 apk add par2cmdline 7zip unrar unzip
 nzbtui

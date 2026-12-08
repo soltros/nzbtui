@@ -1,5 +1,5 @@
 Name:           nzbtui
-Version:        0.4.2
+Version:        0.4.3
 Release:        1%{?dist}
 Summary:        Standalone Rust TUI Usenet client built with Ratatui
 
