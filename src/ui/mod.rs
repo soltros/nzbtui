@@ -870,9 +870,9 @@ impl App {
                             Ok((title, count)) => {
                                 self.snapshot = self.engine.snapshot().await;
                                 if count == 0 {
-                                    self.set_toast(format!("No supported archives found: {}", title), true);
+                                    self.set_toast(format!("No archives or numbered parts found: {}", title), true);
                                 } else {
-                                    self.set_toast(format!("Extracted {} archive(s): {}", count, title), false);
+                                    self.set_toast(format!("Post-processing complete ({} action(s)): {}", count, title), false);
                                 }
                             }
                             Err(err) => self.set_toast(format!("Post-processing failed: {}", err), true),

@@ -2,7 +2,9 @@ use crate::config::PostProcessConfig;
 use crate::nzb::{is_obfuscated_name, sanitize_filename};
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -18,6 +20,118 @@ pub enum Par2VerifyOutcome {
     NeedMoreBlocks { blocks_needed: usize },
     /// No `.par2` index file present or `par2` tool unavailable.
     Skipped(String),
+}
+
+/// Join complete, conventionally numbered release chunks such as `release`,
+/// `release-2`, ... before PAR2 verification and extraction.
+pub fn join_numbered_parts(dir: &Path) -> Result<(usize, Vec<String>)> {
+    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let suffix_re = SUFFIX_RE.get_or_init(|| Regex::new(r"^(.+)-(\d+)$").unwrap());
+    let mut groups: HashMap<String, BTreeMap<u32, PathBuf>> = HashMap::new();
+
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(captures) = suffix_re.captures(name) else {
+            continue;
+        };
+        let Some(index) = captures.get(2).and_then(|m| m.as_str().parse::<u32>().ok()) else {
+            continue;
+        };
+        if index == 0 {
+            continue;
+        }
+        groups
+            .entry(captures[1].to_string())
+            .or_default()
+            .insert(index, path);
+    }
+
+    let mut candidates = Vec::<(String, BTreeMap<u32, PathBuf>)>::new();
+    let mut messages = Vec::new();
+    for (base, mut parts) in groups {
+        let base_path = dir.join(&base);
+        if base_path.is_file() {
+            if parts.contains_key(&1) {
+                continue;
+            }
+            parts.insert(1, base_path);
+        } else if !parts.contains_key(&1) {
+            continue;
+        }
+
+        let Some(&last) = parts.keys().next_back() else {
+            continue;
+        };
+        if parts.len() < 8 {
+            messages.push(format!(
+                "Found only {} numbered pieces for {}; leaving them separate",
+                parts.len(), base
+            ));
+            continue;
+        }
+        let missing: Vec<u32> = (1..=last)
+            .filter(|index| !parts.contains_key(index))
+            .take(8)
+            .collect();
+        if !missing.is_empty() || parts.len() as u32 != last {
+            messages.push(format!(
+                "Cannot join {}: found {} pieces through {}, missing {:?}",
+                base,
+                parts.len(),
+                last,
+                missing
+            ));
+            continue;
+        }
+        candidates.push((base, parts));
+    }
+    candidates.sort_by_key(|(_, parts)| std::cmp::Reverse(parts.len()));
+
+    let mut consumed = Vec::<PathBuf>::new();
+    let mut joined_count = 0usize;
+    for (base, parts) in candidates {
+        if parts.values().any(|path| consumed.contains(path)) {
+            continue;
+        }
+        let base_path = dir.join(&base);
+        let temp_path = dir.join(format!(".nzbtui-join-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+
+        let copy_result = (|| -> Result<()> {
+            for path in parts.values() {
+                let mut input = fs::File::open(path)?;
+                std::io::copy(&mut input, &mut output)?;
+            }
+            output.flush()?;
+            output.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = copy_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        drop(output);
+        fs::rename(&temp_path, &base_path)?;
+        for path in parts.values() {
+            if *path != base_path {
+                fs::remove_file(path)?;
+            }
+            consumed.push(path.clone());
+        }
+        messages.push(format!("Joined {} numbered pieces into {}", parts.len(), base));
+        joined_count += 1;
+    }
+
+    Ok((joined_count, messages))
 }
 
 pub fn which_binary(candidates: &[&str]) -> Option<String> {
@@ -487,6 +601,7 @@ pub fn finalize_output(
         }
     }
 
+    add_detected_media_extensions(&final_dir);
     rename_obfuscated_files(&final_dir, &folder_name);
 
     // Remove temporary working directory
@@ -499,6 +614,7 @@ pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cl
     if !output_dir.is_dir() {
         return Err(anyhow!("Output directory does not exist: {}", output_dir.display()));
     }
+    let (joined, _) = join_numbered_parts(output_dir)?;
     let extract_dir = output_dir.join(".nzbtui-extract-tmp");
     if extract_dir.exists() {
         fs::remove_dir_all(&extract_dir)?;
@@ -506,7 +622,8 @@ pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cl
     let (count, _) = extract_archives(output_dir, &extract_dir, password).await?;
     if count == 0 {
         let _ = fs::remove_dir_all(&extract_dir);
-        return Ok(0);
+        add_detected_media_extensions(output_dir);
+        return Ok(joined);
     }
     move_dir_contents(&extract_dir, output_dir)?;
     let _ = fs::remove_dir(&extract_dir);
@@ -522,7 +639,8 @@ pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cl
             }
         }
     }
-    Ok(count)
+    add_detected_media_extensions(output_dir);
+    Ok(joined + count)
 }
 
 /// If `final_dir` contains obfuscated filenames (e.g. `350127o75I6o3L1o5w08w68K5y275182.mkv`)
@@ -566,6 +684,57 @@ fn rename_obfuscated_files(dir: &Path, clean_title: &str) {
             }
         }
         let _ = fs::rename(&path, &dst);
+    }
+}
+
+fn add_detected_media_extensions(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = media_extension(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if [".mkv", ".mp4", ".m4v", ".mov", ".avi", ".flv", ".ts", ".mpg"]
+            .iter()
+            .any(|known| lower.ends_with(known))
+        {
+            continue;
+        }
+        let destination = path.with_file_name(format!("{}.{}", name, ext));
+        if !destination.exists() {
+            let _ = fs::rename(path, destination);
+        }
+    }
+}
+
+fn media_extension(path: &Path) -> Option<&'static str> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 376];
+    let size = file.read(&mut header).ok()?;
+    let header = &header[..size];
+    if header.starts_with(b"\x1a\x45\xdf\xa3") {
+        Some("mkv")
+    } else if header.len() >= 12 && &header[4..8] == b"ftyp" {
+        Some("mp4")
+    } else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"AVI " {
+        Some("avi")
+    } else if header.starts_with(b"FLV") {
+        Some("flv")
+    } else if header.starts_with(b"\x00\x00\x01\xba") {
+        Some("mpg")
+    } else if header.len() > 188 && header[0] == 0x47 && header[188] == 0x47 {
+        Some("ts")
+    } else {
+        None
     }
 }
 

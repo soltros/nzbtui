@@ -989,6 +989,21 @@ impl DownloadEngine {
 
         let pp = cfg.downloads.post_process.clone();
 
+        // Some indexers publish each chunk as a separate, extensionless NZB file
+        // (`name`, `name-2`, ...). Reassemble complete numbered sets first.
+        match postproc::join_numbered_parts(&work_dir) {
+            Ok((_, messages)) => {
+                for message in messages {
+                    self.log(LogLevel::Info, message).await;
+                }
+            }
+            Err(e) => {
+                self.finish_job(job_id, JobStatus::Failed, Some(e.to_string()), None)
+                    .await;
+                return;
+            }
+        }
+
         // Phase 2: PAR2 Verify + on-demand recovery volume download + Repair
         if pp.verify_par2 {
             self.update_stage(job_id, JobStatus::Verifying, "Verifying PAR2 checksums…")
