@@ -184,17 +184,19 @@ pub async fn extract_archives(
             .unwrap_or_default()
             .to_lowercase();
 
-        let result = if name.ends_with(".rar") || is_old_rar_first(&name) {
+        let kind = archive_kind(&archive);
+        let result = if name.ends_with(".rar") || is_old_rar_first(&name) || kind == Some("rar") {
             extract_rar(&archive, extract_dir, password).await
-        } else if name.ends_with(".7z") || name.ends_with(".7z.001") {
+        } else if name.ends_with(".7z") || name.ends_with(".7z.001") || kind == Some("7z") {
             extract_7z(&archive, extract_dir, password).await
-        } else if name.ends_with(".zip") {
+        } else if name.ends_with(".zip") || kind == Some("zip") {
             extract_zip(&archive, extract_dir, password).await
         } else if name.ends_with(".tar.gz")
             || name.ends_with(".tgz")
             || name.ends_with(".tar.xz")
             || name.ends_with(".tar.bz2")
             || name.ends_with(".tar")
+            || kind == Some("tar")
         {
             extract_tar(&archive, extract_dir).await
         } else {
@@ -258,9 +260,26 @@ fn discover_primary_archives(dir: &Path) -> Vec<PathBuf> {
             || lower.ends_with(".tar")
         {
             archives.push(path);
+        } else if archive_kind(&path).is_some() {
+            // Some indexers publish archive parts without their real extension. Detect
+            // the first volume by its signature so it still reaches extraction.
+            archives.push(path);
         }
     }
     archives
+}
+
+fn archive_kind(path: &Path) -> Option<&'static str> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut sig = [0u8; 8];
+    use std::io::Read;
+    let n = file.read(&mut sig).ok()?;
+    let sig = &sig[..n];
+    if sig.starts_with(b"Rar!\x1a\x07") { Some("rar") }
+    else if sig.starts_with(b"7z\xbc\xaf\x27\x1c") { Some("7z") }
+    else if sig.starts_with(b"PK\x03\x04") || sig.starts_with(b"PK\x05\x06") { Some("zip") }
+    else if sig.starts_with(b"\x1f\x8b") || sig.starts_with(b"BZh") || sig.starts_with(b"\xfd7zXZ\0") { Some("tar") }
+    else { None }
 }
 
 fn is_old_rar_first(_lower: &str) -> bool {
@@ -440,7 +459,7 @@ pub fn finalize_output(
                     continue;
                 }
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if !is_archive_or_par2(name) {
+                    if !is_archive_or_par2(name) && archive_kind(&p).is_none() {
                         let dst = final_dir.join(name);
                         if !dst.exists() {
                             move_entry(&p, &dst)?;
@@ -457,7 +476,9 @@ pub fn finalize_output(
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if pp.cleanup_after_extract && name.to_lowercase().ends_with(".par2") {
+                if pp.cleanup_after_extract
+                    && (name.to_lowercase().ends_with(".par2") || archive_kind(&p).is_some())
+                {
                     continue;
                 }
                 let dst = final_dir.join(name);
@@ -471,6 +492,37 @@ pub fn finalize_output(
     // Remove temporary working directory
     let _ = fs::remove_dir_all(work_dir);
     Ok(final_dir)
+}
+
+/// Add extracted archive contents to an already completed output directory.
+pub async fn post_process_existing(output_dir: &Path, password: Option<&str>, cleanup: bool) -> Result<usize> {
+    if !output_dir.is_dir() {
+        return Err(anyhow!("Output directory does not exist: {}", output_dir.display()));
+    }
+    let extract_dir = output_dir.join(".nzbtui-extract-tmp");
+    if extract_dir.exists() {
+        fs::remove_dir_all(&extract_dir)?;
+    }
+    let (count, _) = extract_archives(output_dir, &extract_dir, password).await?;
+    if count == 0 {
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Ok(0);
+    }
+    move_dir_contents(&extract_dir, output_dir)?;
+    let _ = fs::remove_dir(&extract_dir);
+    if cleanup {
+        for entry in fs::read_dir(output_dir)?.flatten() {
+            let p = entry.path();
+            if p.is_file() && p != extract_dir {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if is_archive_or_par2(name) || archive_kind(&p).is_some() {
+                        fs::remove_file(p)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// If `final_dir` contains obfuscated filenames (e.g. `350127o75I6o3L1o5w08w68K5y275182.mkv`)

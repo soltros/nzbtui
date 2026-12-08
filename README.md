@@ -26,11 +26,14 @@ Search Newznab indexers, enqueue downloads directly, stream articles over multi-
 | `Space` / `p` | Pause or resume selected download job |
 | `P` | Pause or resume all downloads |
 | `x` / `Delete` | Cancel job or remove history item |
+| `e` (Downloads History) | Extract supported archives from a completed download again |
 | `K` / `J` | Move queued job priority up / down |
 | `h` / `l` | Switch sections in Settings (Providers / Indexers / General) |
 | `a` / `e` / `t` / `d` | Add / Edit / Test Connection / Delete in Settings |
 | `?` | Help overlay |
 | `q` / `Ctrl+C` | Quit |
+
+Archive detection uses common extensions and file signatures, including for extensionless RAR, 7z, ZIP, and compressed TAR archives. In Downloads, switch to History and press `e` to extract a completed output folder again.
 
 ## Building Packages
 

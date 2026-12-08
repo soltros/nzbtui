@@ -458,6 +458,23 @@ impl DownloadEngine {
         let _ = fs::remove_file(self.nzb_archive_dir.join(format!("{}.json", id)));
     }
 
+    /// Re-run archive extraction for a completed download in history.
+    pub async fn post_process_history_item(&self, id: Uuid) -> Result<(String, usize)> {
+        let item = self.history.read().await.iter().find(|h| h.id == id).cloned()
+            .ok_or_else(|| anyhow!("Download item not found in history"))?;
+        if item.status != JobStatus::Completed {
+            return Err(anyhow!("Only completed downloads can be post-processed"));
+        }
+        let output = item.output_path.clone().ok_or_else(|| anyhow!("No output path recorded"))?;
+        let password = fs::read(self.nzb_archive_dir.join(format!("{}.json", id)))
+            .ok()
+            .and_then(|json| serde_json::from_slice::<NzbDocument>(&json).ok())
+            .and_then(|nzb| nzb.password);
+        let cleanup = self.config.read().await.downloads.post_process.cleanup_after_extract;
+        let count = postproc::post_process_existing(&output, password.as_deref(), cleanup).await?;
+        Ok((item.title, count))
+    }
+
     pub async fn set_history_export_tag(&self, id: Uuid, tag: Option<String>) {
         {
             let mut hist = self.history.write().await;

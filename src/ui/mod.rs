@@ -863,6 +863,23 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('e') => {
+                if self.downloads_pane == DownloadsPane::History {
+                    if let Some(job) = self.snapshot.history.get(self.history_selected) {
+                        match self.engine.post_process_history_item(job.id).await {
+                            Ok((title, count)) => {
+                                self.snapshot = self.engine.snapshot().await;
+                                if count == 0 {
+                                    self.set_toast(format!("No supported archives found: {}", title), true);
+                                } else {
+                                    self.set_toast(format!("Extracted {} archive(s): {}", count, title), false);
+                                }
+                            }
+                            Err(err) => self.set_toast(format!("Post-processing failed: {}", err), true),
+                        }
+                    }
+                }
+            }
             KeyCode::Char('r') => {
                 if self.downloads_pane == DownloadsPane::History {
                     if let Some(job) = self.snapshot.history.get(self.history_selected).cloned() {

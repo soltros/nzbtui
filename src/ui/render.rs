@@ -961,7 +961,7 @@ fn draw_history_table(
         )
     } else {
         format!(
-            " History ({}) — [Enter] Details  [r] Retry  [o] Open  [x] Remove  [c] Cleanup  [C] Clear All ",
+            " History ({}) — [Enter] Details  [e] Extract  [r] Retry  [o] Open  [x] Remove  [c] Cleanup  [C] Clear All ",
             app.snapshot.history.len()
         )
     };
@@ -1812,7 +1812,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, mode: LayoutMode, very_
         let hint = if mode == LayoutMode::Compact {
             match app.active_tab {
                 ActiveTab::Search => " [/]Srch [c]Cat [S/E] [d]DL [[/]]Pg",
-                ActiveTab::Downloads => " [Space]Pause [w]Pane [r]Retry [x]Del",
+                ActiveTab::Downloads => " [Space]Pause [w]Pane [e]Extract [r]Retry [x]Del",
                 ActiveTab::Settings => " [h/l]Sec [a]Add [e]Edit [t]Test [d]Del",
                 ActiveTab::Logs => " [j/k]Scroll [G]End [a]Auto",
                 ActiveTab::Export => " [t]Tag [e]Exp [E]All [m]Mode",
@@ -1823,7 +1823,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, mode: LayoutMode, very_
                     " [/] Search  [c] Cat  [S] Season  [E] Ep  [[/]] Page  [Space] Mark  [Enter/d] Queue "
                 }
                 ActiveTab::Downloads => {
-                    " [Space] Pause  [P] Pause All  [B] Speed Cap  [r] Retry  [o] Open  [c] Cleanup  [x] Cancel "
+                    " [Space] Pause  [P] Pause All  [B] Speed Cap  [e] Extract History  [r] Retry  [o] Open  [c] Cleanup  [x] Cancel "
                 }
                 ActiveTab::Settings => {
                     " [h/l] Switch Section  [a] Add  [e] Edit  [t] Test  [Space] Toggle  [d] Delete "
@@ -2259,7 +2259,7 @@ fn draw_help_modal(frame: &mut Frame, scroll: u16, area: Rect) {
             Line::from(""),
             Line::from(Span::styled(" Downloads View", theme::title())),
             Line::from("   Space / p | B       Pause or resume job | Set download speed limit"),
-            Line::from("   x / Delete | r | o  Cancel/Remove | Retry failed | Open output folder"),
+            Line::from("   x / Delete | r | e | o  Cancel/Remove | Retry | Extract history item | Open output folder"),
             Line::from("   K / J               Move queued job priority up / down"),
             Line::from("   w / Enter           Switch Queue/History | Details"),
             Line::from("   c / C               Cleanup failed & temp dirs | Clear all history"),
