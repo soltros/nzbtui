@@ -41,7 +41,7 @@ Archive detection uses common extensions and file signatures, including for exte
 
 ```bash
 ./scripts/build-deb.sh
-sudo apt install ./target/debian/nzbtui_0.4.1_amd64.deb
+sudo apt install ./target/debian/nzbtui_0.4.2_amd64.deb
 ```
 
 Using `sudo apt install ./target/debian/...deb` (instead of `dpkg -i`) automatically installs recommended post-processing tools (`par2`, `7zip`/`p7zip-full`, `unrar`, `unzip`) if they are not already present.
@@ -58,7 +58,7 @@ The Alpine package builds a **statically linked musl binary** (`+crt-static`) so
 Install on **iSH (iOS)** or Alpine Linux:
 
 ```sh
-apk add --allow-untrusted ./nzbtui-0.4.1-r0-x86.apk
+apk add --allow-untrusted ./nzbtui-0.4.2-r0-x86.apk
 # Optional post-processing tools on Alpine/iSH:
 apk add par2cmdline 7zip unrar unzip
 nzbtui
