@@ -46,6 +46,8 @@ sudo apt install ./target/debian/nzbtui_0.4.2.1_amd64.deb
 
 The DEB package version includes a `.1` packaging revision; the executable reports its Cargo version (`0.4.2`).
 
+To publish a specific release, run `RELEASE_VERSION=0.4.3 ./scripts/publish-deb.sh`; it builds the `0.4.3.1` DEB and creates the matching `v0.4.3` GitHub release. Without `RELEASE_VERSION`, the script publishes the next patch release.
+
 Using `sudo apt install ./target/debian/...deb` (instead of `dpkg -i`) automatically installs recommended post-processing tools (`par2`, `7zip`/`p7zip-full`, `unrar`, `unzip`) if they are not already present.
 
 ### Alpine Linux & iSH for iOS (`.apk`)

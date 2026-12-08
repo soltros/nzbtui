@@ -42,7 +42,9 @@ CURRENT_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1
 MAJOR="${BASH_REMATCH[1]}"
 MINOR="${BASH_REMATCH[2]}"
 PATCH="${BASH_REMATCH[3]}"
-VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+VERSION="${RELEASE_VERSION:-${MAJOR}.${MINOR}.$((PATCH + 1))}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || die "RELEASE_VERSION must use stable x.y.z format; found '$VERSION'"
 TAG="v$VERSION"
 
 if git show-ref --verify --quiet "refs/tags/$TAG"; then
