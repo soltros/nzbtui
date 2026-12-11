@@ -1475,7 +1475,9 @@ async fn fetch_segment_with_fallback(
     pools: &[Arc<ProviderPool>],
     message_id: &str,
 ) -> Result<Vec<u8>, SegmentFetchError> {
-    let mut last_fatal: Option<String> = None;
+    let mut auth_error = None;
+    let mut provider_error = None;
+    let mut article_missing = false;
 
     for pool in pools {
         let mut attempts = 0u8;
@@ -1484,44 +1486,40 @@ async fn fetch_segment_with_fallback(
             match pool.fetch_body(message_id).await {
                 Ok(data) => return Ok(data),
                 Err(NntpError::ArticleNotFound) => {
-                    // Try next backup provider immediately
+                    article_missing = true;
                     break;
                 }
                 Err(NntpError::AuthFailed(msg)) => {
-                    last_fatal = Some(format!(
+                    auth_error = Some(format!(
                         "Auth failed on '{}': {}",
                         pool.config.name, msg
                     ));
                     break;
                 }
-                Err(NntpError::TooManyConnections(_)) => {
+                Err(err @ NntpError::TooManyConnections(_)) => {
                     if attempts >= 4 {
+                        provider_error = Some(format!("{}: {}", pool.config.name, err));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(400 * attempts as u64)).await;
                 }
-                Err(NntpError::Io(e)) | Err(NntpError::Protocol(e)) => {
+                Err(err @ (NntpError::Io(_) | NntpError::Protocol(_) | NntpError::Timeout)) => {
                     if attempts >= 3 {
-                        last_fatal = Some(format!("{}: {}", pool.config.name, e));
+                        provider_error = Some(format!("{}: {}", pool.config.name, err));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(300 * attempts as u64)).await;
-                }
-                Err(NntpError::Timeout) => {
-                    if attempts >= 3 {
-                        last_fatal = Some(format!("{}: timed out", pool.config.name));
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             }
         }
     }
 
-    if let Some(fatal) = last_fatal {
-        // Only treat auth failure as hard fatal; transient errors across all servers count as missing
-        if fatal.starts_with("Auth failed") {
-            return Err(SegmentFetchError::Fatal(fatal));
+    if let Some(err) = auth_error {
+        return Err(SegmentFetchError::Fatal(err));
+    }
+    if !article_missing {
+        if let Some(err) = provider_error {
+            return Err(SegmentFetchError::Fatal(err));
         }
     }
     Err(SegmentFetchError::Missing)
@@ -1754,6 +1752,40 @@ fn cleanup_orphaned_temp_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exhausted_provider_retries_report_the_server_error() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = crate::config::ProviderConfig::new_template();
+        provider.name = "Test provider".into();
+        provider.host = "127.0.0.1".into();
+        provider.port = listener.local_addr().unwrap().port();
+        provider.tls = false;
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket
+                    .write_all(b"500 Service unavailable\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let pools = [Arc::new(ProviderPool::new(
+            provider,
+            Arc::new(AtomicUsize::new(0)),
+        ))];
+        let result = fetch_segment_with_fallback(&pools, "test@example.invalid").await;
+        assert!(matches!(
+            result,
+            Err(SegmentFetchError::Fatal(message))
+                if message.contains("Test provider") && message.contains("500 Service unavailable")
+        ));
+        server.await.unwrap();
+    }
 
     #[test]
     fn test_transfer_path_move_and_copy_file() {
